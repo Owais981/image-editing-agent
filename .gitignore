@@ -1,0 +1,22 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Django
+backend/db.sqlite3
+backend/media/*
+!backend/media/.gitkeep
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Secrets / local
+.env
+*.log
+
+# Ek baar ke test scripts (sirf ek template ke liye thin)
+backend/fix_template.py
+backend/fix2.py

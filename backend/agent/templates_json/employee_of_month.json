@@ -1,0 +1,22 @@
+{
+  "slug": "employee_of_month",
+  "name": "Employee of the Month",
+  "canvas": {"w": 1080, "h": 1080, "bg": "#0f172a"},
+  "accent": "#fbbf24",
+  "layers": [
+    {"type": "shape", "x": 0, "y": 0, "w": 1080, "h": 16, "fill": "accent"},
+    {"type": "logo", "x": 490, "y": 30, "w": 100},
+    {"type": "text", "id": "heading", "text": "EMPLOYEE OF THE MONTH", "x": 540, "y": 150,
+     "align": "center", "font": "Poppins-Bold", "size": 56, "min_size": 36, "color": "accent", "max_w": 960},
+    {"type": "image_slot", "id": "photo", "x": 340, "y": 240, "w": 400, "h": 400,
+     "shape": "circle", "border": "accent", "border_w": 8},
+    {"type": "text", "id": "name", "text": "{{name}}", "x": 540, "y": 690,
+     "align": "center", "font": "Poppins-Bold", "size": 64, "min_size": 32, "color": "text", "max_w": 940},
+    {"type": "text", "id": "designation", "text": "{{designation}}", "x": 540, "y": 785,
+     "align": "center", "font": "Poppins-Regular", "size": 34, "min_size": 22, "color": "text", "max_w": 900},
+    {"type": "text", "id": "month", "text": "{{month}}", "x": 540, "y": 850,
+     "align": "center", "font": "Poppins-Bold", "size": 38, "color": "accent", "max_w": 900},
+    {"type": "text", "id": "message", "text": "{{message}}", "x": 540, "y": 920,
+     "align": "center", "font": "Poppins-Regular", "size": 28, "color": "text", "max_w": 880, "wrap": true}
+  ]
+}
