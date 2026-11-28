@@ -50,7 +50,7 @@ export default function Review({ template, onClose, onSaved }) {
         </div>
 
         <div className="space-y-3">
-          <p className="text-sm text-slate-600">Har line ka kaam chunein. Khali = jyun ka tyun rehne dein (jaise "Congratulations").</p>
+          <p className="text-sm text-slate-600">Choose what each line is for. "(keep)" leaves the text unchanged (e.g. "Congratulations").</p>
           <div className="max-h-72 overflow-auto space-y-1">
             {lines.map(l => (
               <div key={l.i} className="flex items-center gap-2 text-xs">
@@ -80,7 +80,7 @@ export default function Review({ template, onClose, onSaved }) {
                   <option value="rounded">rounded</option>
                   <option value="circle">circle</option>
                 </select>
-                <label><input type="checkbox" checked={!!photo.cutout} onChange={e => setPh({ cutout: e.target.checked })} /> cutout (photo ka background hatao)</label>
+                <label><input type="checkbox" checked={!!photo.cutout} onChange={e => setPh({ cutout: e.target.checked })} /> cutout (remove the photo background)</label>
               </div>
             </div>
           ) : (
