@@ -1,8 +1,7 @@
 """Reference-image engine: edit only, no AI image generation.
 
-detect(): reads a reference post -> finds text lines (OCR) and where the photo/product sits.
-render(): erases the old text, puts the user's photo/product in that spot, writes new text.
-Works for people (face-aware crop) and for products/objects (cutout + shadow).
+detect(): reads a design -> finds text lines (OCR) and where the photo/product sits.
+render(): replaces only the text you give, puts your photo/product in the photo spot.
 """
 import json
 from pathlib import Path
@@ -77,10 +76,34 @@ def _subject_box(rgb, lines):
     return [int(W * .2), int(H * .2), int(W * .8), int(H * .8)]
 
 
+def _frame_box(rgb, face):
+    """Photo inside a frame: flood-fill the photo's own background around the face -> frame interior."""
+    H, W = rgb.shape[:2]
+    x, y, fw, fh = face
+    seeds = [(x - int(fw * .35), y + fh // 2), (x + fw + int(fw * .35), y + fh // 2),
+             (x + fw // 2, y - int(fh * .25))]
+    for sx, sy in seeds:
+        if not (0 <= sx < W and 0 <= sy < H):
+            continue
+        mask = np.zeros((H + 2, W + 2), np.uint8)
+        cv2.floodFill(rgb.copy(), mask, (sx, sy), 0, (14, 14, 14), (14, 14, 14),
+                      4 | cv2.FLOODFILL_MASK_ONLY | (255 << 8))
+        bx, by, bw, bh = cv2.boundingRect(mask[1:-1, 1:-1])
+        if bw * bh < 2.5 * fw * fh or bw * bh > 0.6 * W * H:
+            continue
+        if bx <= x and by <= y and bx + bw >= x + fw and by + bh >= y + fh:
+            return bx, by, bw, bh
+    return None
+
+
 def detect_slot(img, lines):
     W, H = img.size
     face = detect_face(img)
     if face:
+        fb = _frame_box(np.array(img), face)
+        if fb:
+            return ({'x': fb[0], 'y': fb[1], 'w': fb[2], 'h': fb[3], 'shape': 'rect', 'radius': 0,
+                     'overlay': None, 'cutout': False}, 'person')
         x, y, fw, fh = face
         side = fw * 2.2
         cx, cy = x + fw / 2, y + fh * 0.6
@@ -192,6 +215,12 @@ def _font(name, size):
         return ImageFont.load_default()
 
 
+def _calibrate(fontname, text, target_h):
+    """Font size at which `text` is as tall as the original line, whatever font the design used."""
+    b = _font(fontname, 100).getbbox(text or 'Ag')
+    return 100.0 * target_h / max(b[3] - b[1], 1)
+
+
 def _wrap(draw, text, font, max_w):
     lines, cur = [], ''
     for w in text.split():
@@ -237,8 +266,7 @@ def _erase_old_subject(img, slot):
     return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
 
-def _erase_text(img, lines):
-    boxes = [L['box'] for L in lines if L.get('field')]
+def _erase_boxes(img, boxes):
     if not boxes:
         return img
     bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
@@ -249,33 +277,127 @@ def _erase_text(img, lines):
     return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
 
+def _first_cluster(lines):
+    """Lines of one field that sit together (same text block). Far-away lines are left alone."""
+    lines = sorted(lines, key=lambda l: (l['box'][1], l['box'][0]))
+    out = [lines[0]]
+    for L in lines[1:]:
+        p = out[-1]['box']
+        ph = max(p[3] - p[1], 1)
+        if L['box'][1] - p[3] <= 1.5 * ph:
+            out.append(L)
+        else:
+            break
+    return out
+
+
+def _split_lines(text, n):
+    """Split the title into n consecutive chunks of words with the shortest possible longest chunk."""
+    import itertools
+    words = text.split()
+    n = max(1, min(n, len(words)))
+    best = None
+    for cuts in itertools.combinations(range(1, len(words)), n - 1):
+        idx = (0,) + cuts + (len(words),)
+        chunks = [' '.join(words[idx[i]:idx[i + 1]]) for i in range(n)]
+        cost = max(len(c) for c in chunks)
+        if best is None or cost < best[0]:
+            best = (cost, chunks)
+    return best[1] if best else [text]
+
+
+def _draw_title_lines(draw, base_arr, lines, text, W):
+    """Title made of several lines (maybe different colours / on a coloured bar): one chunk of words per line."""
+    lines = sorted(lines, key=lambda l: (l['box'][1], l['box'][0]))
+    src = ' '.join(l.get('text', '') for l in lines)
+    if len(src) > 3 and src.isupper():
+        text = text.upper()
+    for L, part in zip(lines, _split_lines(text, len(lines))):
+        x0, y0, x1, y1 = L['box']
+        bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+        cx = (x0 + x1) / 2.0
+        fname = L.get('font', 'Poppins-Bold')
+        center = L.get('align') == 'center'
+        limit = 2 * min(cx, W - cx) * 0.96 if center else W - x0 - 0.04 * W
+        max_w = min(max(bw * 1.25, bw), limit)
+        f, wl, lh = _fit(draw, part, fname, _calibrate(fname, L.get('text', ''), bh), max_w, bh * 1.6, False)
+        local = np.median(base_arr[max(y0, 0):y1, max(x0, 0):x1].reshape(-1, 3), axis=0)
+        color = _hex(L.get('color') or [255, 255, 255])
+        if contrast(color, _hex(local)) < 3:
+            color = auto_text_color(_hex(local))
+        y = y0 + (bh - lh) / 2
+        if center:
+            draw.text((cx, y), part, font=f, fill=color, anchor='ma')
+        else:
+            draw.text((x0, y), part, font=f, fill=color, anchor='la')
+
+
 def render(spec_file, photo_path, fields, out_path):
+    """photo_path may be None: then only the text is replaced and the design's own photo stays."""
     spec_file = Path(spec_file)
     folder = spec_file.parent
     cfg = json.loads(spec_file.read_text(encoding='utf-8'))
     W, H = cfg['size']
     warnings = []
+    fields = {k: str(v).strip() for k, v in (fields or {}).items() if v and str(v).strip()}
+
+    from . import person as _person
+    slot = cfg.get('photo')
+    pinfo = None
+    if photo_path and slot and (slot.get('cutout') or slot.get('shape') == 'circle'):
+        try:
+            pinfo = _person.ensure(folder)
+        except Exception as exc:
+            warnings.append('Could not remove the old person (%s).' % str(exc)[:80])
+        if pinfo and not slot.get('cutout'):
+            b = pinfo['box']
+            if (b[2] - b[0]) * (b[3] - b[1]) < 2.0 * slot['w'] * slot['h']:
+                pinfo = None  # a normal photo spot, not a whole person standing in the design
+            else:
+                cfg['photo']['cutout'] = True  # whole person in the design: cut the new person out too
+    person_mode = bool(pinfo)
+    if person_mode:
+        margins = [l['box'][0] for l in cfg['lines'] if l.get('field') in ('title', 'role', 'message', 'month')]
+        for L in cfg['lines']:
+            if (L.get('field') == 'name' and L.get('align') == 'left' and margins
+                    and L['box'][0] > min(margins) + 0.08 * W):
+                L['box'][0] = int(min(margins))
+
+    groups = {}
+    for f in {L.get('field') for L in cfg['lines'] if L.get('field') in fields}:
+        groups[f] = _first_cluster([L for L in cfg['lines'] if L.get('field') == f])
+    kept = sorted({L['field'] for L in cfg['lines'] if L.get('field') and L['field'] not in fields})
+    if kept:
+        warnings.append('Not provided, original text kept: %s.' % ', '.join(kept))
 
     bg_path = folder / (cfg.get('background') or 'template.png')
     base = Image.open(bg_path if bg_path.exists() else folder / 'template.png').convert('RGB')
     if base.size != (W, H):
         base = base.resize((W, H), Image.LANCZOS)
-    base = _erase_text(base, cfg['lines'])
-    if cfg.get('photo') and cfg['photo'].get('cutout') and cfg.get('background') in (None, 'template.png') and cfg.get('kind') == 'object':
-        base = _erase_old_subject(base, cfg['photo'])
+    if person_mode:
+        base = Image.open(folder / pinfo['bg']).convert('RGB')
+        if base.size != (W, H):
+            base = base.resize((W, H), Image.LANCZOS)
+    base = _person.erase_text_pixels(base, [L['box'] for ls in groups.values() for L in ls])
+    slot = cfg.get('photo')
+    if (photo_path and slot and slot.get('cutout') and cfg.get('kind') == 'object'
+            and cfg.get('background') in (None, 'template.png')):
+        base = _erase_old_subject(base, slot)
     canvas = base.convert('RGBA')
 
-    photo = load_image(photo_path)
-    face = detect_face(photo)
-    slot = cfg.get('photo')
-    method = None
-    if slot:
+    face, method = None, None
+    if photo_path and slot:
+        photo = load_image(photo_path)
+        face = detect_face(photo)
         sx, sy, sw, sh = [int(slot[k]) for k in ('x', 'y', 'w', 'h')]
         if slot.get('cutout'):
             rgba, method = cutout(photo)
             if method == 'grabcut':
                 warnings.append('Background removal model not available, used a simpler cutout.')
-            _place_cutout(canvas, rgba, slot, face)
+            if person_mode and face:
+                _person.place_person(canvas, rgba, face, pinfo['face'], pinfo['box'])
+            else:
+                _place_cutout(canvas, rgba, slot, face)
         else:
             piece = _cover(photo, sw, sh, face).convert('RGBA')
             piece.putalpha(_shape_mask((sw, sh), slot.get('shape', 'rect'), slot.get('radius')))
@@ -283,39 +405,51 @@ def render(spec_file, photo_path, fields, out_path):
         ov = slot.get('overlay')
         if ov and (folder / ov).exists():
             canvas.alpha_composite(Image.open(folder / ov).convert('RGBA').resize((W, H)))
-    else:
-        warnings.append('No photo spot in this template.')
+    elif photo_path and not slot:
+        warnings.append('No photo spot in this design.')
 
     out = canvas.convert('RGB')
     draw = ImageDraw.Draw(out)
     base_arr = np.array(base)
-    for L in cfg['lines']:
-        field = L.get('field')
-        text = (fields or {}).get(field) if field else None
-        if not text:
+    for field, lines in groups.items():
+        text = fields[field]
+        if field == 'title' and len(lines) > 1:
+            _draw_title_lines(draw, base_arr, lines, text, W)
             continue
-        x0, y0, x1, y1 = L['box']
-        bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
-        cx = (x0 + x1) / 2.0
-        if L.get('align') == 'center':
-            max_w = min(bw * 1.8, 2 * min(cx, W - cx) * 0.96)
+        first = lines[0]
+        ux0, uy0 = min(l['box'][0] for l in lines), min(l['box'][1] for l in lines)
+        ux1, uy1 = max(l['box'][2] for l in lines), max(l['box'][3] for l in lines)
+        uw, uh = max(ux1 - ux0, 1), max(uy1 - uy0, 1)
+        avgh = sum(l['box'][3] - l['box'][1] for l in lines) / float(len(lines))
+        cx = (ux0 + ux1) / 2.0
+        src = ' '.join(l.get('text', '') for l in lines)
+        if len(src) > 3 and src.isupper():  # design uses CAPS -> keep that style
+            text = text.upper()
+        multi = len(lines) > 1
+        wrap = multi or field in ('message', 'title')
+        if first.get('align') == 'center':
+            limit = 2 * min(cx, W - cx) * 0.96
         else:
-            max_w = min(bw * 1.8, W - x0 - 0.04 * W)
-        wrap = field in ('message', 'title')
-        start = min(bh * float(L.get('scale', 0.95)), 0.07 * H if wrap else 0.2 * H)
-        max_h = bh * 1.5 if wrap else bh * 1.6
-        f, lines, lh = _fit(draw, str(text), L.get('font', 'Poppins-Regular'), start, max_w, max_h, wrap)
-        local = np.median(base_arr[max(y0, 0):y1, max(x0, 0):x1].reshape(-1, 3), axis=0)
-        color = _hex(L.get('color') or [255, 255, 255])
+            limit = W - ux0 - 0.04 * W
+        max_w = min(max(uw * (1.25 if wrap else 1.8), uw), limit)
+        if person_mode and first.get('align') != 'center':
+            max_w = min(max_w, max(pinfo['face'][0] - 10 - ux0, uw))
+        fname = first.get('font', 'Poppins-Regular')
+        start = min(_calibrate(fname, first.get('text', ''), avgh), 0.07 * H if wrap else 0.2 * H)
+        max_h = uh * 1.15 if multi else avgh * 1.6
+        f, wl, lh = _fit(draw, text, fname, start, max_w, max_h, wrap)
+        local = np.median(base_arr[max(uy0, 0):uy1, max(ux0, 0):ux1].reshape(-1, 3), axis=0)
+        color = _hex(first.get('color') or [255, 255, 255])
         if contrast(color, _hex(local)) < 3:
             color = auto_text_color(_hex(local))
-        y = y0 if wrap else y0 + (bh - lh * len(lines)) / 2
-        for ln in lines:
-            if L.get('align') == 'center':
+        y = uy0 + (uh - lh * len(wl)) / 2
+        for ln in wl:
+            if first.get('align') == 'center':
                 draw.text((cx, y), ln, font=f, fill=color, anchor='ma')
             else:
-                draw.text((x0, y), ln, font=f, fill=color, anchor='la')
+                draw.text((ux0, y), ln, font=f, fill=color, anchor='la')
             y += lh
 
     out.save(out_path, 'PNG')
-    return {'warnings': warnings, 'face_found': bool(face), 'cutout_method': method}
+    return {'warnings': warnings, 'face_found': bool(face), 'cutout_method': method,
+            'applied': sorted(groups)}

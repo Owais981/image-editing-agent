@@ -1,0 +1,120 @@
+"""Whole-person replace: find the old person in the template, remove them, put the new person in their place."""
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+_sess = None
+
+
+def session():
+    global _sess
+    if _sess is None:
+        from rembg import new_session
+        _sess = new_session('u2net')
+    return _sess
+
+
+def find_person(img, face):
+    """Mask of the whole old person (hair, body, arms): the foreground region that touches the face."""
+    from rembg import remove
+    alpha = np.array(remove(img.convert('RGB'), session=session()).getchannel('A'))
+    m = (alpha > 40).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
+    x, y, w, h = face
+    fx, fy = int(x + w / 2), int(y + h / 2)
+    probe = labels[max(fy - h // 4, 0):fy + h // 4 + 1, max(fx - w // 4, 0):fx + w // 4 + 1]
+    ids = set(int(v) for v in np.unique(probe)) - {0}
+    if not ids and n > 1:
+        ids = {1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))}
+    if not ids:
+        return None, None
+    keep = np.isin(labels, list(ids)).astype(np.uint8) * 255
+    ys, xs = np.where(keep > 0)
+    return keep, [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+
+def fill_region(img, mask, grow=25):
+    """Fill the removed person with the surrounding background (smooth, done at low resolution)."""
+    arr = cv2.cvtColor(np.array(img.convert('RGB')), cv2.COLOR_RGB2BGR)
+    H, W = mask.shape
+    m = cv2.dilate(mask, np.ones((grow, grow), np.uint8))
+    s = 0.25
+    sw, sh = max(int(W * s), 1), max(int(H * s), 1)
+    small = cv2.resize(arr, (sw, sh), interpolation=cv2.INTER_AREA)
+    ms = (cv2.resize(m, (sw, sh), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255
+    filled = cv2.inpaint(small, ms, 7, cv2.INPAINT_TELEA)
+    up = cv2.resize(filled, (W, H), interpolation=cv2.INTER_CUBIC)
+    soft = (cv2.GaussianBlur(m, (11, 11), 0).astype(np.float32) / 255.0)[..., None]
+    out = (arr * (1 - soft) + up * soft).astype(np.uint8)
+    return Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+
+
+def erase_text_pixels(img, boxes):
+    """Remove text only (not the whole box): pixels that differ from the local background get filled in."""
+    rgb = np.array(img.convert('RGB'))
+    H, W = rgb.shape[:2]
+    for x0, y0, x1, y1 in boxes:
+        pad = max(6, int((y1 - y0) * 0.15))
+        x0, y0, x1, y1 = max(x0 - pad, 0), max(y0 - pad, 0), min(x1 + pad, W), min(y1 + pad, H)
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        m = 30
+        cx0, cy0, cx1, cy1 = max(x0 - m, 0), max(y0 - m, 0), min(x1 + m, W), min(y1 + m, H)
+        crop = rgb[cy0:cy1, cx0:cx1].copy()
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        ks = max(31, int((y1 - y0) * 0.9) | 1)
+        diff = cv2.absdiff(gray, cv2.medianBlur(gray, ks))
+        mask = (diff > 22).astype(np.uint8) * 255
+        box = np.zeros_like(mask)
+        box[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] = 255
+        mask = cv2.dilate(cv2.bitwise_and(mask, box), np.ones((7, 7), np.uint8))
+        out = cv2.inpaint(cv2.cvtColor(crop, cv2.COLOR_RGB2BGR), mask, 6, cv2.INPAINT_TELEA)
+        rgb[cy0:cy1, cx0:cx1] = cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb)
+
+
+def place_person(canvas, rgba, new_face, old_face, old_box):
+    """Put the new person where the old one was: same head size and position, body down to the old bottom."""
+    nx, ny, nw, nh = new_face
+    ox, oy, ow, oh = old_face
+    ncx, ncy = nx + nw / 2.0, ny + nh / 2.0
+    ocx, ocy = ox + ow / 2.0, oy + oh / 2.0
+    s = ow / float(nw)
+    bbox = rgba.getchannel('A').point(lambda v: 255 if v > 20 else 0).getbbox()
+    a_bottom = bbox[3] if bbox else rgba.height
+    if a_bottom - ncy > 0:
+        need = (old_box[3] - ocy) / float(a_bottom - ncy)  # scale at which the body reaches the old bottom
+        if need > s:
+            s = min(need, s * 1.25)
+    w, h = max(int(rgba.width * s), 1), max(int(rgba.height * s), 1)
+    big = rgba.resize((w, h), Image.LANCZOS)
+    layer = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+    layer.paste(big, (int(round(ocx - ncx * s)), int(round(ocy - ncy * s))), big)
+    canvas.alpha_composite(layer)
+
+
+def ensure(folder):
+    """Info about the old person in a template (face, body box, clean background). Built once, then cached."""
+    folder = Path(folder)
+    meta = folder / 'person.json'
+    if meta.exists() and (folder / 'clean_person.png').exists():
+        return json.loads(meta.read_text(encoding='utf-8'))
+    tpl = folder / 'template.png'
+    if not tpl.exists():
+        return None
+    from .analysis import detect_face, load_image
+    img = load_image(tpl)
+    face = detect_face(img)
+    if not face:
+        return None
+    mask, bbox = find_person(img, face)
+    if mask is None:
+        return None
+    fill_region(img, mask).save(folder / 'clean_person.png')
+    info = {'face': [int(v) for v in face], 'box': bbox, 'bg': 'clean_person.png'}
+    meta.write_text(json.dumps(info), encoding='utf-8')
+    return info
